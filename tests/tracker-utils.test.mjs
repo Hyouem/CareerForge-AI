@@ -8,7 +8,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -25,6 +25,7 @@ import {
   foldStatusInput,
   resolveCanonicalState,
   containedReportTarget,
+  writeFileAtomic,
 } from '../tracker-utils.mjs';
 
 test('rebuildRow preserves the final cell with or without a trailing pipe', () => {
@@ -202,6 +203,39 @@ test('containedReportTarget returns a dead target when there is no reports/ fold
     // design — merge-tracker compares two cells without reading either file —
     // so the lexical answer stands instead of collapsing to null.
     assert.equal(containedReportTarget('[7](reports/missing.md)', root), join(root, 'reports', 'missing.md'));
+  } finally {
+    rmSync(parent, { recursive: true, force: true });
+  }
+});
+
+test('writeFileAtomic refuses to write through a symlink whose target escapes the repo', () => {
+  const parent = mkdtempSync(join(tmpdir(), 'career-ops-write-guard-'));
+  const root = join(parent, 'repo');
+  const outside = join(parent, 'outside');
+  try {
+    mkdirSync(root, { recursive: true });
+    mkdirSync(outside, { recursive: true });
+    writeFileSync(join(outside, 'secret.md'), 'private\n');
+    // A symlink inside the repo pointing outside it.
+    symlinkSync(outside, join(root, 'link-outside'), process.platform === 'win32' ? 'junction' : 'dir');
+
+    // Writing through the symlink must not create/replace the target outside.
+    assert.throws(() => writeFileAtomic(join(root, 'link-outside', 'overwritten.md'), 'pwned'), {
+      name: 'Error',
+    });
+    assert.equal(existsSync(join(outside, 'overwritten.md')), false, 'outside file must not be created');
+  } finally {
+    rmSync(parent, { recursive: true, force: true });
+  }
+});
+
+test('writeFileAtomic still writes a normal in-repo path', () => {
+  const parent = mkdtempSync(join(tmpdir(), 'career-ops-write-ok-'));
+  const root = join(parent, 'repo');
+  try {
+    mkdirSync(root, { recursive: true });
+    writeFileAtomic(join(root, 'normal.md'), 'ok\n');
+    assert.equal(readFileSync(join(root, 'normal.md'), 'utf8'), 'ok\n');
   } finally {
     rmSync(parent, { recursive: true, force: true });
   }

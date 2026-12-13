@@ -21,6 +21,7 @@ import { acquireDirLock } from './lib/dir-lock.mjs';
 import { renameSyncWithRetry } from './lib/rename-retry.mjs';
 export { RENAME_RETRY_DELAYS_MS, isRenameContention, renameSyncWithRetry } from './lib/rename-retry.mjs';
 import { normalizeTextKey, firstLinkTarget, unwrapReportUrlToken } from './tracker-parse.mjs';
+import { getCareerOpsRoot } from './path-resolver.mjs';
 
 /**
  * Minimum age before directory age alone may condemn an ownerless lock or
@@ -840,17 +841,54 @@ export async function openTrackerTransaction(appsFile, options = {}) {
  * @param {{mode?: number}} [options] - `mode`: permission bits for the replacement.
  * @returns {void}
  */
-export function writeFileAtomic(path, content, { mode } = {}) {
+export function writeFileAtomic(path, content, { mode, rootDir } = {}) {
+  // Symlink guard: refuse to write through a symlink whose resolved target
+  // escapes the workspace root. Prevents an attacker who plants a symlink
+  // inside data/ from causing an arbitrary file write outside the root.
+  // The boundary always comes from the actual workspace root (lexical form),
+  // never from the destination path's own directory or a symlinked config
+  // directory, so a workspace that symlinks its data/ folder still resolves
+  // to the repo rather than the symlink's target.
+  const root = rootDir ? resolve(rootDir) : getCareerOpsRoot();
+  try {
+    const lst = lstatSync(path);
+    if (lst.isSymbolicLink()) {
+      const target = realpathSync(path);
+      if (!pathIsInsideCanonical(target, root)) {
+        throw new Error(`writeFileAtomic refused: ${path} is a symlink resolving outside ${root}`);
+      }
+    }
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw err;
+  }
+  // Also guard the parent directory chain: a symlinked directory inside the
+  // root that points outside it would let the temp file land outside.
+  // Traverse upward but stop at the workspace root boundary; do not require
+  // ancestors above the workspace to resolve inside it.
+  let dir = dirname(path);
+  while (true) {
+    try {
+      const lst = lstatSync(dir);
+      if (lst.isSymbolicLink()) {
+        const target = realpathSync(dir);
+        if (!pathIsInsideCanonical(target, root)) {
+          throw new Error(`writeFileAtomic refused: directory ${dir} is a symlink resolving outside ${root}`);
+        }
+      }
+    } catch (err) {
+      if (err.code !== 'ENOENT') throw err;
+      break;
+    }
+    const parent = dirname(dir);
+    if (parent === dir || pathIsInside(parent, root)) break;
+    dir = parent;
+  }
+
   const tmpPath = join(dirname(path), `.${basename(path)}.${process.pid}.${Date.now()}.${randomUUID()}.tmp`);
   try {
-    // flush: fsync before the rename, so a write error that surfaces only at
-    // sync time (ENOSPC on some filesystems), or a crash, cannot leave the
-    // rename durable and the data not.
     if (mode === undefined) {
       writeFileSync(tmpPath, content, { flush: true });
     } else {
-      // Creation honours the umask, so it can only narrow `mode`; chmod then
-      // sets it exactly.
       writeFileSync(tmpPath, content, { mode, flush: true });
       chmodSync(tmpPath, mode);
     }

@@ -6,6 +6,7 @@ import { curatedCompanyDomain } from "@/lib/company";
 import { companyCacheKey } from "@/lib/core/logo-cache-key.mjs";
 import { companyDomains } from "@/lib/core/company-domains.mjs";
 import { cacheLogoResult, resolveLogo } from "@/lib/core/logo-fetch.mjs";
+import { isAllowedLogoDomain } from "@/lib/core/logo-allowed-domains.mjs";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -37,6 +38,8 @@ export async function GET(req: NextRequest) {
   let candidates: string[];
   if (domain) {
     if (!DOMAIN_RE.test(domain) || domain.includes("..")) return new Response("bad domain", { status: 400 });
+    // SSRF guard: only an explicitly allowed domain may be fetched.
+    if (!isAllowedLogoDomain(domain)) return new Response("domain not allowed", { status: 400 });
     key = domain.replace(/[^a-z0-9.-]/g, "_");
     candidates = [domain];
   } else if (company) {
@@ -46,7 +49,9 @@ export async function GET(req: NextRequest) {
     const companyKey = companyCacheKey(company);
     if (!companyKey) return new Response("bad company", { status: 400 });
     key = companyKey;
-    candidates = companyDomains(company, curatedCompanyDomain);
+    // Filter candidates through the allowed list: a company whose domains are
+    // all outside it gets no logo rather than an arbitrary fetch.
+    candidates = companyDomains(company, curatedCompanyDomain).filter((d) => isAllowedLogoDomain(d));
     if (candidates.length === 0) return new Response("no logo", { status: 404 });
   } else {
     return new Response("need domain or company", { status: 400 });
